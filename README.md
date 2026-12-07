@@ -109,3 +109,15 @@ Use this tool responsibly and at your own risk. Mass-blocking or unblocking acco
 ## License
 
 This project is licensed under the [MIT License](LICENSE).
+
+---
+
+#### Does anyone have a coffee for me 🥹? 
+<Details>
+  <summary><b>Support</b></summary>
+
+  If you like this project, you can support me by buying me a coffee. Thanks! 🫶
+
+  [![Ko-fi](https://img.shields.io/badge/support_me_on_ko--fi-F16061?style=for-the-badge&logo=kofi&logoColor=f5f5f5)](https://ko-fi.com/haveyoutriedducktape)
+
+</Details>

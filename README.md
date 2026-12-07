@@ -8,7 +8,7 @@ A lightweight, beginner-friendly browser userscript that lets you **block or unb
 
 ---
 
-## Quick Start Guide (No Coding Experience Needed)
+## Quick Start Guide
 
 Follow these five steps to get started in under two minutes:
 

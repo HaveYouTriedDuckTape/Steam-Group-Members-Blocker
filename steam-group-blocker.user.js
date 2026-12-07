@@ -1,14 +1,15 @@
 // ==UserScript==
 // @name         Steam Group Members Blocker
-// @namespace    https://github.com/HaveYouTriedDuckTape/steam-group-blocker-userscript
-// @version      1.0.0
+// @namespace    https://github.com/HaveYouTriedDuckTape/Steam-Group-Members-Blocker
+// @version      1.1.0
 // @description  Block or unblock members of any public Steam group directly from your browser (Dry-Run, Whitelist, Pause/Resume, Rate-Limiting, Circuit-Breaker, and Multi-Tab-safe Resume Cache).
 // @author       HaveYouTriedDuckTape
 // @license      MIT
-// @homepageURL  https://github.com/HaveYouTriedDuckTape/steam-group-blocker-userscript
-// @supportURL   https://github.com/HaveYouTriedDuckTape/steam-group-blocker-userscript/issues
-// @updateURL    https://raw.githubusercontent.com/HaveYouTriedDuckTape/steam-group-blocker-userscript/main/steam-group-blocker.user.js
-// @downloadURL  https://raw.githubusercontent.com/HaveYouTriedDuckTape/steam-group-blocker-userscript/main/steam-group-blocker.user.js
+// @icon         https://steamcommunity.com/favicon.ico
+// @homepageURL  https://github.com/HaveYouTriedDuckTape/Steam-Group-Members-Blocker
+// @supportURL   https://github.com/HaveYouTriedDuckTape/Steam-Group-Members-Blocker/issues
+// @updateURL    https://raw.githubusercontent.com/HaveYouTriedDuckTape/Steam-Group-Members-Blocker/main/steam-group-blocker.user.js
+// @downloadURL  https://raw.githubusercontent.com/HaveYouTriedDuckTape/Steam-Group-Members-Blocker/main/steam-group-blocker.user.js
 // @match        https://steamcommunity.com/groups/*
 // @match        https://steamcommunity.com/gid/*
 // @grant        GM_getValue
@@ -41,12 +42,21 @@
   const MAX_RETRIES = 3;
   const BASE_BACKOFF_MS = 1_000;
   const PAGE_FETCH_DELAY_MS = 350;
+  const MIN_DELAY_MS = 250;
+  const DEFAULT_DELAY_MS = 750;
   const STATE_FLUSH_INTERVAL = 20;
 
   // Circuit-breaker thresholds
   const BREAKER_FAIL_STREAK = 10;
   const BREAKER_WINDOW_SIZE = 10;
   const BREAKER_ERROR_RATE = 0.5;
+
+  // Ensure we are on an expected HTTPS Steam Community origin
+  const CURRENT_HOST = window.location.hostname.toLowerCase();
+  if (window.location.protocol !== "https:" || !ALLOWED_HOSTS.has(CURRENT_HOST)) {
+    return;
+  }
+  const ORIGIN = window.location.origin;
 
   /**
    * Extracts the canonical Steam group URL from the current page path.
@@ -59,11 +69,29 @@
     const slug = parts[1];
     if (type !== "groups" && type !== "gid") return null;
     if (type === "gid" && !/^\d+$/.test(slug)) return null;
-    return `https://steamcommunity.com/${type}/${slug}`;
+    return `${ORIGIN}/${type}/${slug}`;
   }
 
   const GROUP_URL = getCanonicalGroupUrl();
   if (!GROUP_URL) return;
+
+  // ===========================================================================
+  // Custom Error Types
+  // ===========================================================================
+
+  class AuthExpiredError extends Error {
+    constructor(msg) {
+      super(msg);
+      this.name = "AuthExpiredError";
+    }
+  }
+
+  class SteamXmlError extends Error {
+    constructor(msg) {
+      super(msg);
+      this.name = "SteamXmlError";
+    }
+  }
 
   // ===========================================================================
   // Steam Session & Persistence Helpers
@@ -77,7 +105,13 @@
   /** Reads the CSRF token (`sessionid`) from cookies or Steam's page globals. */
   function getSessionId() {
     const match = document.cookie.match(/(?:^|;\s*)sessionid=([^;]+)/);
-    if (match && match[1]) return decodeURIComponent(match[1]);
+    if (match && match[1]) {
+      try {
+        return decodeURIComponent(match[1]);
+      } catch {
+        return match[1];
+      }
+    }
     try {
       const pw = getPageWindow();
       if (pw && pw.g_sessionID) return String(pw.g_sessionID);
@@ -125,19 +159,22 @@
   /**
    * Merges a delta of newly processed IDs into the latest persisted state map.
    * Prevents parallel tabs from overwriting each other's progress.
+   * Returns the updated total number of cached entries.
    */
   function mergeAndSaveState(deltaMap) {
     const entries = Object.entries(deltaMap);
-    if (entries.length === 0) return;
+    const latest = loadStateMap();
+    if (entries.length === 0) return Object.keys(latest).length;
+
+    for (const [sid, action] of entries) {
+      latest[sid] = action;
+    }
     try {
-      const latest = loadStateMap();
-      for (const [sid, action] of entries) {
-        latest[sid] = action;
-      }
       GM_setValue(STORAGE_KEYS.STATE, JSON.stringify(latest));
     } catch (err) {
       console.error("[SGB] Failed to persist resume state:", err);
     }
+    return Object.keys(latest).length;
   }
 
   function clearStateMap() {
@@ -149,13 +186,13 @@
   }
 
   function loadSettings() {
-    const defaults = { mode: "block", delayMs: 750, resume: true };
+    const defaults = { mode: "block", delayMs: DEFAULT_DELAY_MS, resume: true };
     try {
       const raw = GM_getValue(STORAGE_KEYS.SETTINGS, "{}");
       const parsed = typeof raw === "string" ? JSON.parse(raw) : raw;
       return {
         mode: parsed?.mode === "unblock" ? "unblock" : "block",
-        delayMs: Math.max(250, parseInt(parsed?.delayMs, 10) || 750),
+        delayMs: Math.max(MIN_DELAY_MS, parseInt(parsed?.delayMs, 10) || DEFAULT_DELAY_MS),
         resume: typeof parsed?.resume === "boolean" ? parsed.resume : true,
       };
     } catch {
@@ -182,7 +219,7 @@
   }
 
   // ===========================================================================
-  // Timing, Pause/Abort Signals, Retry-After & XML Parsing
+  // Timing, Timeout Signals, Retry-After & Response Parsers
   // ===========================================================================
 
   function makeAbortError() {
@@ -264,7 +301,8 @@
 
   /**
    * Parses a Steam `/memberslistxml/` response page.
-   * Detects XML parser errors and Steam's `<error>` element.
+   * Throws `SteamXmlError` for explicit Steam `<error>` nodes (permanent) and
+   * standard `Error` for malformed XML/HTML pages (retryable).
    */
   function parseMembersXml(xmlText, fallbackPage) {
     const parser = new DOMParser();
@@ -278,7 +316,7 @@
 
     const errNode = doc.querySelector("error");
     if (errNode && errNode.textContent?.trim()) {
-      throw new Error(`Steam XML error: ${errNode.textContent.trim()}`);
+      throw new SteamXmlError(`Steam XML error: ${errNode.textContent.trim()}`);
     }
 
     const totalPages = Math.max(
@@ -302,16 +340,43 @@
     return { ids, totalPages, currentPage, hasNext };
   }
 
+  /**
+   * Interprets Steam's BlockUserAjax JSON payload.
+   * Supports both bare JSON primitives (e.g. `true`, `false`, `1`, `21`, `84`)
+   * and wrapper objects (`{ success: ..., message: ... }`).
+   */
+  function parseAjaxOutcome(data) {
+    const isObj = data !== null && typeof data === "object";
+    const s = isObj ? data.success : data;
+
+    if (
+      s === true ||
+      s === 1 ||
+      s === "1" ||
+      (typeof s === "string" && s.trim().toLowerCase() === "true")
+    ) {
+      return { status: "ok", reason: null };
+    }
+
+    if (s === 21 || s === "21") {
+      return { status: "auth_expired", reason: "EResult 21 (NotLoggedOn)" };
+    }
+
+    if (s === 84 || s === "84") {
+      return { status: "rate_limit", reason: "EResult 84 (RateLimitExceeded)" };
+    }
+
+    const detail = isObj ? data.message || data.error || "" : "";
+    const cleanDetail = detail ? ` (${String(detail).slice(0, 80)})` : "";
+    return {
+      status: "fail",
+      reason: `Steam rejected request (response: ${String(s)}${cleanDetail})`,
+    };
+  }
+
   // ===========================================================================
   // Steam API Calls (Same-Origin fetch)
   // ===========================================================================
-
-  class AuthExpiredError extends Error {
-    constructor(msg) {
-      super(msg);
-      this.name = "AuthExpiredError";
-    }
-  }
 
   /** Fetches and parses a single XML member list page with timeout & retries. */
   async function fetchMembersPage(page, userSignal, onStatus) {
@@ -343,13 +408,14 @@
 
       // Ensure redirects stayed on steamcommunity.com
       if (resp.url) {
+        let finalHost = "";
         try {
-          const finalHost = new URL(resp.url).hostname.toLowerCase();
-          if (!ALLOWED_HOSTS.has(finalHost)) {
-            throw new Error(`Unexpected redirect to external host: ${finalHost}`);
-          }
-        } catch (urlErr) {
-          if (String(urlErr.message || "").startsWith("Unexpected redirect")) throw urlErr;
+          finalHost = new URL(resp.url).hostname.toLowerCase();
+        } catch {
+          finalHost = "";
+        }
+        if (finalHost && !ALLOWED_HOSTS.has(finalHost)) {
+          throw new Error(`Unexpected redirect to external host: ${finalHost}`);
         }
       }
 
@@ -358,7 +424,10 @@
         try {
           return parseMembersXml(text, page);
         } catch (parseErr) {
-          if (attempt > MAX_RETRIES) throw parseErr;
+          // Do not retry explicit permanent Steam <error> responses
+          if (parseErr instanceof SteamXmlError || attempt > MAX_RETRIES) {
+            throw parseErr;
+          }
           const waitMs = computeBackoffMs(attempt, null);
           onStatus(`XML error (page ${page}) – retrying in ${(waitMs / 1000).toFixed(1)}s`);
           await sleepAbortable(waitMs, userSignal);
@@ -380,21 +449,28 @@
 
   /**
    * Sends a BlockUserAjax POST request for a single SteamID64.
-   * Handles per-request timeouts, login redirects, EResult 21 (NotLoggedOn),
-   * and EResult 84 (RateLimitExceeded).
+   * Returns `{ ok: boolean, reason: string | null }`.
+   * Throws `AbortError` on user stop and `AuthExpiredError` on expired login.
    */
-  async function postBlockAction(steamid, mode, sessionId, userSignal, onStatus) {
-    const url = "https://steamcommunity.com/actions/BlockUserAjax";
-    const body = new URLSearchParams({
-      sessionID: sessionId,
-      steamid: String(steamid),
-      block: mode === "block" ? "1" : "0",
-      ajax: "1",
-      json: "1",
-    });
+  async function postBlockAction(steamid, mode, fallbackSessionId, userSignal, onStatus) {
+    const url = `${ORIGIN}/actions/BlockUserAjax`;
 
     for (let attempt = 1; attempt <= MAX_RETRIES + 1; attempt++) {
       if (userSignal.aborted) throw makeAbortError();
+
+      // Re-read sessionid cookie before each request in case Steam rotates it mid-run
+      const activeSessionId = getSessionId() || fallbackSessionId;
+      if (!activeSessionId) {
+        throw new AuthExpiredError("Steam sessionid cookie missing. Please reload and log in.");
+      }
+
+      const body = new URLSearchParams({
+        sessionID: activeSessionId,
+        steamid: String(steamid),
+        block: mode === "block" ? "1" : "0",
+        ajax: "1",
+        json: "1",
+      });
 
       const req = createRequestSignal(userSignal, REQUEST_TIMEOUT_MS);
       let resp;
@@ -413,19 +489,29 @@
         });
       } catch (err) {
         if (userSignal.aborted) throw makeAbortError();
-        if (attempt > MAX_RETRIES) return false;
+        const reason = err?.name === "TimeoutError" ? "Request timed out" : "Network error";
+        if (attempt > MAX_RETRIES) {
+          console.warn(`[SGB] sid=${steamid} failed: ${reason}`, err);
+          return { ok: false, reason };
+        }
         const waitMs = computeBackoffMs(attempt, null);
-        onStatus(`Network/timeout (${steamid}) – retrying in ${(waitMs / 1000).toFixed(1)}s`);
+        onStatus(`${reason} (${steamid}) – retrying in ${(waitMs / 1000).toFixed(1)}s`);
         await sleepAbortable(waitMs, userSignal);
         continue;
       } finally {
         req.cleanup();
       }
 
-      // With redirect: "manual", a redirect to /login yields type === "opaqueredirect"
+      // With redirect: "manual", a login redirect yields type === "opaqueredirect"
       if (resp.type === "opaqueredirect" || (resp.status >= 300 && resp.status < 400)) {
         throw new AuthExpiredError(
           "Redirect detected – your Steam session has expired. Please reload and log in again."
+        );
+      }
+
+      if (resp.status === 401) {
+        throw new AuthExpiredError(
+          "HTTP 401 Unauthorized – your Steam session has expired. Please reload and log in again."
         );
       }
 
@@ -434,28 +520,35 @@
         try {
           data = await resp.json();
         } catch {
-          return false;
+          const reason = `Non-JSON response (HTTP ${resp.status})`;
+          console.warn(`[SGB] sid=${steamid} failed: ${reason}`);
+          return { ok: false, reason };
         }
-        const s = data?.success;
-        if (s === true || s === 1 || s === "1" || String(s).toLowerCase() === "true") {
-          return true;
+
+        const outcome = parseAjaxOutcome(data);
+        if (outcome.status === "ok") {
+          return { ok: true, reason: null };
         }
-        if (s === 21 || s === "21") {
+        if (outcome.status === "auth_expired") {
           throw new AuthExpiredError(
             "Steam returned EResult 21 (NotLoggedOn). Please reload and log in again."
           );
         }
-        if ((s === 84 || s === "84") && attempt <= MAX_RETRIES) {
+        if (outcome.status === "rate_limit" && attempt <= MAX_RETRIES) {
           const waitMs = computeBackoffMs(attempt, resp.headers.get("Retry-After"));
           onStatus(`Steam rate limit (EResult 84) – cooling down ${(waitMs / 1000).toFixed(1)}s`);
           await sleepAbortable(waitMs, userSignal);
           continue;
         }
-        return false;
+
+        console.warn(`[SGB] sid=${steamid} failed: ${outcome.reason}`);
+        return { ok: false, reason: outcome.reason };
       }
 
       if (!RETRYABLE_HTTP.has(resp.status) || attempt > MAX_RETRIES) {
-        return false;
+        const reason = `HTTP ${resp.status}`;
+        console.warn(`[SGB] sid=${steamid} failed: ${reason}`);
+        return { ok: false, reason };
       }
 
       const waitMs = computeBackoffMs(attempt, resp.headers.get("Retry-After"));
@@ -463,21 +556,21 @@
       await sleepAbortable(waitMs, userSignal);
     }
 
-    return false;
+    return { ok: false, reason: "Max retries exceeded" };
   }
 
   // ===========================================================================
   // UI Panel (Safe DOM construction, no innerHTML)
   // ===========================================================================
 
-  function createPanel(initialSettings) {
+  function createPanel(initialSettings, initialCacheCount) {
     const root = document.createElement("div");
     root.id = "sgb-panel";
     Object.assign(root.style, {
       position: "fixed",
       right: "16px",
       bottom: "16px",
-      width: "335px",
+      width: "340px",
       background: "#1b2838",
       color: "#c7d5e0",
       border: "1px solid #66c0f4",
@@ -573,7 +666,7 @@
     // Delay between requests (ms)
     const delayInput = styleInput(document.createElement("input"));
     delayInput.type = "number";
-    delayInput.min = "250";
+    delayInput.min = String(MIN_DELAY_MS);
     delayInput.step = "100";
     delayInput.value = String(initialSettings.delayMs);
 
@@ -629,8 +722,9 @@
     statusText.textContent = "Ready (Dry-Run enabled).";
     Object.assign(statusText.style, {
       color: "#8f98a0",
-      minHeight: "30px",
+      minHeight: "32px",
       lineHeight: "1.35",
+      wordBreak: "break-word",
     });
 
     const statsText = document.createElement("div");
@@ -667,7 +761,7 @@
     stopBtn.disabled = true;
     stopBtn.style.opacity = "0.5";
 
-    const resetBtn = makeButton("Clear Resume Cache", "#2a475e");
+    const resetBtn = makeButton(`Clear Resume Cache (${initialCacheCount})`, "#2a475e");
 
     btnRow.append(startBtn, pauseBtn, stopBtn);
     body.append(
@@ -708,12 +802,23 @@
   // Main Controller
   // ===========================================================================
 
-  const ui = createPanel(loadSettings());
+  const ui = createPanel(loadSettings(), Object.keys(loadStateMap()).length);
   let activeController = null;
+  let activeFlushFn = null;
   let isLiveRunActive = false;
   let isPaused = false;
 
+  function updateCacheButtonLabel(count) {
+    const n = typeof count === "number" ? count : Object.keys(loadStateMap()).length;
+    ui.resetBtn.textContent = `Clear Resume Cache (${n})`;
+  }
+
+  function onPageHide() {
+    if (activeFlushFn) activeFlushFn();
+  }
+
   function onBeforeUnload(event) {
+    if (activeFlushFn) activeFlushFn();
     if (isLiveRunActive) {
       event.preventDefault();
       event.returnValue = "";
@@ -727,8 +832,10 @@
 
     if (isLiveRunActive) {
       window.addEventListener("beforeunload", onBeforeUnload);
+      window.addEventListener("pagehide", onPageHide);
     } else {
       window.removeEventListener("beforeunload", onBeforeUnload);
+      window.removeEventListener("pagehide", onPageHide);
     }
 
     ui.startBtn.disabled = running;
@@ -756,6 +863,8 @@
   }
 
   async function waitWhilePaused(signal) {
+    if (!isPaused) return;
+    setStatus("Paused. Click Resume to continue.");
     while (isPaused) {
       await sleepAbortable(200, signal);
     }
@@ -764,6 +873,7 @@
   ui.resetBtn.addEventListener("click", () => {
     if (window.confirm("Clear all saved resume progress?")) {
       clearStateMap();
+      updateCacheButtonLabel(0);
       setStatus("Resume cache cleared.");
     }
   });
@@ -788,7 +898,11 @@
     const dryRun = ui.dryRunCheck.checked;
     const useResume = ui.resumeCheck.checked;
     const maxTargets = Math.max(0, parseInt(ui.maxInput.value, 10) || 0);
-    const delayMs = Math.max(250, parseInt(ui.delayInput.value, 10) || 750);
+    const delayMs = Math.max(MIN_DELAY_MS, parseInt(ui.delayInput.value, 10) || DEFAULT_DELAY_MS);
+
+    // Reflect sanitized numeric values back into the inputs
+    ui.maxInput.value = String(maxTargets);
+    ui.delayInput.value = String(delayMs);
 
     // Persist preferences & whitelist before starting
     saveSettings({ mode, delayMs, resume: useResume });
@@ -816,18 +930,29 @@
 
     activeController = new AbortController();
     const { signal } = activeController;
-    setRunning(true, !dryRun);
-    setProgress(0, 1);
 
     const initialStateMap = loadStateMap();
     const pendingDelta = Object.create(null);
     let dirtyWrites = 0;
+
+    function flushPendingDelta() {
+      if (dirtyWrites <= 0) return;
+      const totalCached = mergeAndSaveState(pendingDelta);
+      for (const key of Object.keys(pendingDelta)) delete pendingDelta[key];
+      dirtyWrites = 0;
+      updateCacheButtonLabel(totalCached);
+    }
+
+    activeFlushFn = flushPendingDelta;
+    setRunning(true, !dryRun);
+    setProgress(0, 1);
 
     let skippedKnown = 0;
     let skippedProtected = 0;
     let ok = 0;
     let err = 0;
     let failStreak = 0;
+    let lastFailureReason = "";
     const recentOutcomes = [];
 
     const updateStats = () => {
@@ -849,9 +974,11 @@
         const res = await fetchMembersPage(page, signal, setStatus);
         totalPages = res.totalPages;
 
+        let newUniqueOnPage = 0;
         for (const sid of res.ids) {
           if (seen.has(sid)) continue;
           seen.add(sid);
+          newUniqueOnPage++;
 
           if (protectedIds.has(sid)) {
             skippedProtected++;
@@ -871,6 +998,7 @@
         if (
           !res.hasNext ||
           page >= totalPages ||
+          newUniqueOnPage === 0 ||
           (maxTargets > 0 && targets.length >= maxTargets)
         ) {
           break;
@@ -905,24 +1033,23 @@
           `${mode === "block" ? "Blocking" : "Unblocking"} ${i + 1}/${targets.length} (${sid}) …`
         );
 
-        const success = await postBlockAction(sid, mode, sessionId, signal, setStatus);
+        const result = await postBlockAction(sid, mode, sessionId, signal, setStatus);
 
-        if (success) {
+        if (result.ok) {
           ok++;
           failStreak = 0;
           pendingDelta[sid] = mode;
           dirtyWrites++;
           if (dirtyWrites >= STATE_FLUSH_INTERVAL) {
-            mergeAndSaveState(pendingDelta);
-            for (const key of Object.keys(pendingDelta)) delete pendingDelta[key];
-            dirtyWrites = 0;
+            flushPendingDelta();
           }
         } else {
           err++;
           failStreak++;
+          if (result.reason) lastFailureReason = result.reason;
         }
 
-        recentOutcomes.push(success);
+        recentOutcomes.push(result.ok);
         if (recentOutcomes.length > BREAKER_WINDOW_SIZE) {
           recentOutcomes.shift();
         }
@@ -932,8 +1059,9 @@
 
         // Circuit-breaker check: consecutive failures
         if (failStreak >= BREAKER_FAIL_STREAK) {
+          const reasonSuffix = lastFailureReason ? `; last: ${lastFailureReason}` : "";
           setStatus(
-            `Circuit-breaker tripped (${failStreak} consecutive failures). Progress saved.`
+            `Circuit-breaker tripped (${failStreak} consecutive failures${reasonSuffix}). Progress saved.`
           );
           return;
         }
@@ -943,8 +1071,9 @@
           const windowFailures = recentOutcomes.filter((x) => !x).length;
           const errRate = windowFailures / recentOutcomes.length;
           if (errRate > BREAKER_ERROR_RATE) {
+            const reasonSuffix = lastFailureReason ? `; last: ${lastFailureReason}` : "";
             setStatus(
-              `Circuit-breaker tripped (${Math.round(errRate * 100)}% error rate). Progress saved.`
+              `Circuit-breaker tripped (${Math.round(errRate * 100)}% error rate${reasonSuffix}). Progress saved.`
             );
             return;
           }
@@ -957,7 +1086,8 @@
         }
       }
 
-      setStatus(`Done! ${ok} succeeded, ${err} failed.`);
+      const finalSuffix = err > 0 && lastFailureReason ? ` (last error: ${lastFailureReason})` : "";
+      setStatus(`Done! ${ok} succeeded, ${err} failed.${finalSuffix}`);
     } catch (e) {
       if (e.name === "AbortError") {
         setStatus(`Stopped by user (progress saved: ${ok} OK).`);
@@ -968,7 +1098,8 @@
         setStatus(`Error: ${e.message || e}`);
       }
     } finally {
-      if (dirtyWrites > 0) mergeAndSaveState(pendingDelta);
+      flushPendingDelta();
+      activeFlushFn = null;
       activeController = null;
       setRunning(false);
     }

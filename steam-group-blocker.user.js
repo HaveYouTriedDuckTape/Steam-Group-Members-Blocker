@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Steam Group Members Blocker
 // @namespace    https://github.com/HaveYouTriedDuckTape/Steam-Group-Members-Blocker
-// @version      1.1.0
-// @description  Block or unblock members of any public Steam group directly from your browser (Dry-Run, Whitelist, Pause/Resume, Rate-Limiting, Circuit-Breaker, and Multi-Tab-safe Resume Cache).
+// @version      1.2.0
+// @description  User-friendly tool to block or unblock members of any public Steam group directly in your browser (Whitelist, Pause/Resume, Adaptive Rate-Limiting, Circuit-Breaker, and Multi-Tab-safe Resume Cache).
 // @author       HaveYouTriedDuckTape
 // @license      MIT
 // @icon         https://steamcommunity.com/favicon.ico
@@ -21,29 +21,40 @@
 (function () {
   "use strict";
 
-  // Do not run inside iframes or inject the panel twice
+  // Do not run inside embedded iframes or inject the panel twice
   if (window.top !== window.self) return;
-  if (document.getElementById("sgb-panel")) return;
+  if (document.getElementById("sgb-panel-host")) return;
 
   // ===========================================================================
   // Configuration & Constants
   // ===========================================================================
 
   const STORAGE_KEYS = {
+    // Keep STATE and WHITELIST on v1 so existing users keep their data on update
     STATE: "sgb_processed_state_v1",
     WHITELIST: "sgb_whitelist_v1",
-    SETTINGS: "sgb_settings_v1",
+    // Bump SETTINGS to v2 so upgraded users automatically receive the +30% faster default
+    SETTINGS: "sgb_settings_v2",
   };
 
   const ALLOWED_HOSTS = new Set(["steamcommunity.com", "www.steamcommunity.com"]);
   const RETRYABLE_HTTP = new Set([429, 500, 502, 503, 504]);
 
+  // Speed settings (~30% faster than v1.1.0 defaults: 750ms -> 525ms, 350ms -> 245ms)
+  const SPEED_PRESETS = {
+    normal: { label: "Normal (Recommended)", delayMs: 525 },
+    fast: { label: "Fast (Higher rate-limit risk)", delayMs: 350 },
+    slow: { label: "Careful (Safest for huge groups)", delayMs: 900 },
+  };
+
   const REQUEST_TIMEOUT_MS = 20_000;
   const MAX_RETRIES = 3;
   const BASE_BACKOFF_MS = 1_000;
-  const PAGE_FETCH_DELAY_MS = 350;
-  const MIN_DELAY_MS = 250;
-  const DEFAULT_DELAY_MS = 750;
+  const PAGE_FETCH_DELAY_MS = 245;
+  const MIN_DELAY_MS = 175;
+  const DEFAULT_DELAY_MS = SPEED_PRESETS.normal.delayMs;
+  const MAX_ADAPTIVE_DELAY_MS = 2_500;
+  const JITTER_RATIO = 0.15;
   const STATE_FLUSH_INTERVAL = 20;
 
   // Circuit-breaker thresholds
@@ -62,18 +73,32 @@
    * Extracts the canonical Steam group URL from the current page path.
    * Works on group root pages and sub-pages (e.g. /groups/<slug>/members).
    */
-  function getCanonicalGroupUrl() {
+  function getCanonicalGroupInfo() {
     const parts = window.location.pathname.split("/").filter(Boolean);
     if (parts.length < 2) return null;
     const type = parts[0].toLowerCase();
     const slug = parts[1];
     if (type !== "groups" && type !== "gid") return null;
     if (type === "gid" && !/^\d+$/.test(slug)) return null;
-    return `${ORIGIN}/${type}/${slug}`;
+    return {
+      url: `${ORIGIN}/${type}/${slug}`,
+      slug,
+    };
   }
 
-  const GROUP_URL = getCanonicalGroupUrl();
-  if (!GROUP_URL) return;
+  const GROUP_INFO = getCanonicalGroupInfo();
+  if (!GROUP_INFO) return;
+  const GROUP_URL = GROUP_INFO.url;
+
+  /** Reads a human-friendly group display name from the Steam page DOM. */
+  function getGroupDisplayName() {
+    const el =
+      document.querySelector(".grouppage_header_name") ||
+      document.querySelector(".group_header_name") ||
+      document.querySelector("h1");
+    const raw = (el?.textContent || "").replace(/\s+/g, " ").trim();
+    return raw || GROUP_INFO.slug;
+  }
 
   // ===========================================================================
   // Custom Error Types
@@ -122,9 +147,9 @@
   }
 
   /**
-   * Reads the logged-in user's SteamID64 from Steam's page globals.
-   * Steam sets `g_steamID = false` when logged out, making this reliable for
-   * both login verification and self-block protection.
+   * Reads the logged-in user's SteamID64 from Steam's page globals, with a
+   * read-only inline script fallback for strict sandboxed userscript managers.
+   * Steam sets `g_steamID = false` when logged out.
    */
   function getOwnSteamId() {
     try {
@@ -132,7 +157,18 @@
       const sid = pw ? pw.g_steamID : null;
       if (sid && /^\d{16,20}$/.test(String(sid))) return String(sid);
     } catch {
-      // Ignore sandbox access errors
+      // Fallback below
+    }
+
+    // Fallback: inspect inline scripts for `g_steamID = "7656..."`
+    try {
+      for (const script of document.scripts) {
+        if (script.src || !script.textContent) continue;
+        const m = script.textContent.match(/\bg_steamID\s*=\s*["'](\d{16,20})["']/);
+        if (m && m[1]) return m[1];
+      }
+    } catch {
+      // Ignore DOM access errors
     }
     return null;
   }
@@ -156,6 +192,8 @@
     return clean;
   }
 
+  let storageQuotaWarned = false;
+
   /**
    * Merges a delta of newly processed IDs into the latest persisted state map.
    * Prevents parallel tabs from overwriting each other's progress.
@@ -172,7 +210,10 @@
     try {
       GM_setValue(STORAGE_KEYS.STATE, JSON.stringify(latest));
     } catch (err) {
-      console.error("[SGB] Failed to persist resume state:", err);
+      if (!storageQuotaWarned) {
+        storageQuotaWarned = true;
+        console.error("[SGB] Failed to persist resume state (storage full?):", err);
+      }
     }
     return Object.keys(latest).length;
   }
@@ -180,20 +221,39 @@
   function clearStateMap() {
     try {
       GM_setValue(STORAGE_KEYS.STATE, "{}");
+      storageQuotaWarned = false;
     } catch (err) {
       console.error("[SGB] Failed to clear resume state:", err);
     }
   }
 
   function loadSettings() {
-    const defaults = { mode: "block", delayMs: DEFAULT_DELAY_MS, resume: true };
+    const defaults = {
+      mode: "block",
+      speedPreset: "normal",
+      delayMs: DEFAULT_DELAY_MS,
+      resume: true,
+      dryRun: false, // Disabled by default for immediate usability
+      collapsed: false,
+    };
     try {
       const raw = GM_getValue(STORAGE_KEYS.SETTINGS, "{}");
       const parsed = typeof raw === "string" ? JSON.parse(raw) : raw;
+      const preset =
+        parsed?.speedPreset && Object.hasOwn(SPEED_PRESETS, parsed.speedPreset)
+          ? parsed.speedPreset
+          : "normal";
+      const parsedDelay = parseInt(parsed?.delayMs, 10);
       return {
         mode: parsed?.mode === "unblock" ? "unblock" : "block",
-        delayMs: Math.max(MIN_DELAY_MS, parseInt(parsed?.delayMs, 10) || DEFAULT_DELAY_MS),
+        speedPreset: parsed?.speedPreset === "custom" ? "custom" : preset,
+        delayMs:
+          Number.isFinite(parsedDelay) && parsedDelay >= MIN_DELAY_MS
+            ? parsedDelay
+            : SPEED_PRESETS[preset].delayMs,
         resume: typeof parsed?.resume === "boolean" ? parsed.resume : true,
+        dryRun: false, // Always default to live mode on page load (user can toggle preview anytime)
+        collapsed: Boolean(parsed?.collapsed),
       };
     } catch {
       return defaults;
@@ -208,22 +268,44 @@
     }
   }
 
-  /** Parses whitespace/comma/semicolon-separated SteamID64 entries. */
-  function parseWhitelist(rawText) {
+  /**
+   * Parses whitespace/comma/semicolon-separated SteamID64 entries.
+   * Returns both valid IDs and count of ignored invalid tokens for user feedback.
+   */
+  function parseWhitelistDetailed(rawText) {
     const ids = new Set();
+    let invalidCount = 0;
     for (const token of String(rawText || "").split(/[\s,;]+/)) {
       const cleaned = token.trim();
-      if (/^\d{16,20}$/.test(cleaned)) ids.add(cleaned);
+      if (!cleaned) continue;
+      if (/^\d{16,20}$/.test(cleaned)) {
+        ids.add(cleaned);
+      } else {
+        invalidCount++;
+      }
     }
-    return ids;
+    return { ids, invalidCount };
   }
 
   // ===========================================================================
-  // Timing, Timeout Signals, Retry-After & Response Parsers
+  // Timing, Formatting, Retry-After & Response Parsers
   // ===========================================================================
 
   function makeAbortError() {
     return new DOMException("Aborted", "AbortError");
+  }
+
+  /** Formats milliseconds into a friendly ETA string (e.g. "~1m 20s left"). */
+  function formatEta(ms) {
+    if (!Number.isFinite(ms) || ms <= 0) return "";
+    const totalSec = Math.max(1, Math.round(ms / 1000));
+    if (totalSec < 60) return `~${totalSec}s left`;
+    const mins = Math.floor(totalSec / 60);
+    const secs = totalSec % 60;
+    if (mins < 60) return `~${mins}m ${secs}s left`;
+    const hours = Math.floor(mins / 60);
+    const remMins = mins % 60;
+    return `~${hours}h ${remMins}m left`;
   }
 
   /** Abortable sleep without leaking timers or event listeners. */
@@ -310,13 +392,13 @@
 
     if (doc.querySelector("parsererror")) {
       throw new Error(
-        `Invalid XML on page ${fallbackPage} (possible rate-limit or HTML error page).`
+        `Invalid XML on page ${fallbackPage} (possible temporary rate-limit or Steam error page).`
       );
     }
 
     const errNode = doc.querySelector("error");
     if (errNode && errNode.textContent?.trim()) {
-      throw new SteamXmlError(`Steam XML error: ${errNode.textContent.trim()}`);
+      throw new SteamXmlError(`Steam error: ${errNode.textContent.trim()}`);
     }
 
     const totalPages = Math.max(
@@ -396,10 +478,10 @@
       } catch (err) {
         if (userSignal.aborted) throw makeAbortError();
         if (attempt > MAX_RETRIES) {
-          throw new Error(`Network/timeout error on page ${page}: ${err.message || err}`);
+          throw new Error(`Could not load page ${page} (network or timeout error).`);
         }
         const waitMs = computeBackoffMs(attempt, null);
-        onStatus(`Network/timeout (page ${page}) – retrying in ${(waitMs / 1000).toFixed(1)}s`);
+        onStatus(`Connection hiccup (page ${page}) – retrying in ${(waitMs / 1000).toFixed(1)}s…`);
         await sleepAbortable(waitMs, userSignal);
         continue;
       } finally {
@@ -424,35 +506,41 @@
         try {
           return parseMembersXml(text, page);
         } catch (parseErr) {
-          // Do not retry explicit permanent Steam <error> responses
           if (parseErr instanceof SteamXmlError || attempt > MAX_RETRIES) {
             throw parseErr;
           }
           const waitMs = computeBackoffMs(attempt, null);
-          onStatus(`XML error (page ${page}) – retrying in ${(waitMs / 1000).toFixed(1)}s`);
+          onStatus(`Steam returned an error page – retrying in ${(waitMs / 1000).toFixed(1)}s…`);
           await sleepAbortable(waitMs, userSignal);
           continue;
         }
       }
 
       if (!RETRYABLE_HTTP.has(resp.status) || attempt > MAX_RETRIES) {
-        throw new Error(`HTTP ${resp.status} while fetching page ${page}`);
+        throw new Error(`Steam returned HTTP ${resp.status} while loading member list.`);
       }
 
       const waitMs = computeBackoffMs(attempt, resp.headers.get("Retry-After"));
-      onStatus(`HTTP ${resp.status} (page ${page}) – waiting ${(waitMs / 1000).toFixed(1)}s`);
+      onStatus(`Steam is busy (HTTP ${resp.status}) – waiting ${(waitMs / 1000).toFixed(1)}s…`);
       await sleepAbortable(waitMs, userSignal);
     }
 
-    throw new Error(`Failed to fetch page ${page} after ${MAX_RETRIES + 1} attempts.`);
+    throw new Error(`Failed to load page ${page} after ${MAX_RETRIES + 1} attempts.`);
   }
 
   /**
    * Sends a BlockUserAjax POST request for a single SteamID64.
    * Returns `{ ok: boolean, reason: string | null }`.
-   * Throws `AbortError` on user stop and `AuthExpiredError` on expired login.
+   * Calls `onRateLimit()` whenever Steam signals HTTP 429 or EResult 84.
    */
-  async function postBlockAction(steamid, mode, fallbackSessionId, userSignal, onStatus) {
+  async function postBlockAction(
+    steamid,
+    mode,
+    fallbackSessionId,
+    userSignal,
+    onStatus,
+    onRateLimit
+  ) {
     const url = `${ORIGIN}/actions/BlockUserAjax`;
 
     for (let attempt = 1; attempt <= MAX_RETRIES + 1; attempt++) {
@@ -461,7 +549,9 @@
       // Re-read sessionid cookie before each request in case Steam rotates it mid-run
       const activeSessionId = getSessionId() || fallbackSessionId;
       if (!activeSessionId) {
-        throw new AuthExpiredError("Steam sessionid cookie missing. Please reload and log in.");
+        throw new AuthExpiredError(
+          "Your Steam session ended. Please refresh the page and sign in again."
+        );
       }
 
       const body = new URLSearchParams({
@@ -495,7 +585,7 @@
           return { ok: false, reason };
         }
         const waitMs = computeBackoffMs(attempt, null);
-        onStatus(`${reason} (${steamid}) – retrying in ${(waitMs / 1000).toFixed(1)}s`);
+        onStatus(`${reason} – retrying in ${(waitMs / 1000).toFixed(1)}s…`);
         await sleepAbortable(waitMs, userSignal);
         continue;
       } finally {
@@ -505,13 +595,13 @@
       // With redirect: "manual", a login redirect yields type === "opaqueredirect"
       if (resp.type === "opaqueredirect" || (resp.status >= 300 && resp.status < 400)) {
         throw new AuthExpiredError(
-          "Redirect detected – your Steam session has expired. Please reload and log in again."
+          "Your Steam session expired. Please refresh the page and sign in again."
         );
       }
 
       if (resp.status === 401) {
         throw new AuthExpiredError(
-          "HTTP 401 Unauthorized – your Steam session has expired. Please reload and log in again."
+          "Steam session unauthorized (HTTP 401). Please refresh and sign in again."
         );
       }
 
@@ -520,7 +610,7 @@
         try {
           data = await resp.json();
         } catch {
-          const reason = `Non-JSON response (HTTP ${resp.status})`;
+          const reason = `Unexpected response from Steam (HTTP ${resp.status})`;
           console.warn(`[SGB] sid=${steamid} failed: ${reason}`);
           return { ok: false, reason };
         }
@@ -531,18 +621,25 @@
         }
         if (outcome.status === "auth_expired") {
           throw new AuthExpiredError(
-            "Steam returned EResult 21 (NotLoggedOn). Please reload and log in again."
+            "You were signed out of Steam (EResult 21). Please refresh and sign in again."
           );
         }
         if (outcome.status === "rate_limit" && attempt <= MAX_RETRIES) {
+          onRateLimit();
           const waitMs = computeBackoffMs(attempt, resp.headers.get("Retry-After"));
-          onStatus(`Steam rate limit (EResult 84) – cooling down ${(waitMs / 1000).toFixed(1)}s`);
+          onStatus(
+            `Steam asked us to slow down – cooling off for ${(waitMs / 1000).toFixed(1)}s…`
+          );
           await sleepAbortable(waitMs, userSignal);
           continue;
         }
 
         console.warn(`[SGB] sid=${steamid} failed: ${outcome.reason}`);
         return { ok: false, reason: outcome.reason };
+      }
+
+      if (resp.status === 429) {
+        onRateLimit();
       }
 
       if (!RETRYABLE_HTTP.has(resp.status) || attempt > MAX_RETRIES) {
@@ -552,7 +649,9 @@
       }
 
       const waitMs = computeBackoffMs(attempt, resp.headers.get("Retry-After"));
-      onStatus(`HTTP ${resp.status} – cooling down ${(waitMs / 1000).toFixed(1)}s`);
+      onStatus(
+        `Steam is busy (HTTP ${resp.status}) – cooling off for ${(waitMs / 1000).toFixed(1)}s…`
+      );
       await sleepAbortable(waitMs, userSignal);
     }
 
@@ -560,240 +659,554 @@
   }
 
   // ===========================================================================
-  // UI Panel (Safe DOM construction, no innerHTML)
+  // Shadow-DOM UI (Clean, CSS-Isolated, Beginner-Friendly)
   // ===========================================================================
 
-  function createPanel(initialSettings, initialCacheCount) {
-    const root = document.createElement("div");
-    root.id = "sgb-panel";
-    Object.assign(root.style, {
+  function createPanel(initialSettings, initialCacheCount, groupName, isLoggedIn) {
+    const host = document.createElement("div");
+    host.id = "sgb-panel-host";
+    Object.assign(host.style, {
       position: "fixed",
-      right: "16px",
-      bottom: "16px",
-      width: "340px",
-      background: "#1b2838",
-      color: "#c7d5e0",
-      border: "1px solid #66c0f4",
-      borderRadius: "6px",
-      boxShadow: "0 8px 24px rgba(0, 0, 0, 0.55)",
-      fontFamily: "Arial, Helvetica, sans-serif",
-      fontSize: "12px",
-      zIndex: "999999",
-      overflow: "hidden",
+      right: "18px",
+      bottom: "18px",
+      zIndex: "2147483647",
+      fontFamily: "system-ui, -apple-system, Segoe UI, Roboto, Arial, sans-serif",
     });
 
-    // Collapsible header
+    const shadow = host.attachShadow({ mode: "open" });
+
+    const style = document.createElement("style");
+    style.textContent = `
+      *, *::before, *::after { box-sizing: border-box; }
+      .card {
+        width: 348px;
+        background: #1b2838;
+        color: #dbe6f0;
+        border: 1px solid #3c5b78;
+        border-radius: 10px;
+        box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
+        font-size: 13px;
+        line-height: 1.4;
+        overflow: hidden;
+      }
+      .header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        padding: 10px 12px;
+        background: #171a21;
+        border-bottom: 1px solid #2a3f55;
+        cursor: pointer;
+        user-select: none;
+      }
+      .header-left {
+        min-width: 0;
+        display: flex;
+        flex-direction: column;
+        gap: 2px;
+      }
+      .title {
+        font-weight: 700;
+        font-size: 13px;
+        color: #66c0f4;
+        letter-spacing: 0.2px;
+      }
+      .subtitle {
+        font-size: 11px;
+        color: #8f98a0;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .header-right {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        flex-shrink: 0;
+      }
+      .pill {
+        font-size: 10px;
+        font-weight: 700;
+        padding: 2px 7px;
+        border-radius: 999px;
+        text-transform: uppercase;
+        letter-spacing: 0.3px;
+      }
+      .pill-ok { background: rgba(92, 126, 16, 0.28); color: #a4d007; border: 1px solid rgba(164, 208, 7, 0.4); }
+      .pill-warn { background: rgba(184, 59, 59, 0.28); color: #ff8a8a; border: 1px solid rgba(255, 138, 138, 0.4); }
+      .toggle-btn {
+        width: 22px;
+        height: 22px;
+        display: grid;
+        place-items: center;
+        border-radius: 5px;
+        background: #243547;
+        color: #c7d5e0;
+        font-weight: 700;
+        font-size: 14px;
+      }
+      .body {
+        padding: 12px;
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+      }
+      .body.hidden { display: none; }
+
+      /* Mode segmented switch */
+      .mode-switch {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 6px;
+        background: #141e2a;
+        padding: 4px;
+        border-radius: 7px;
+        border: 1px solid #2a3f55;
+      }
+      .mode-btn {
+        border: none;
+        border-radius: 5px;
+        padding: 7px 8px;
+        font-size: 12px;
+        font-weight: 700;
+        cursor: pointer;
+        background: transparent;
+        color: #8f98a0;
+        transition: background 0.15s, color 0.15s;
+      }
+      .mode-btn:hover:not(:disabled) { color: #ffffff; }
+      .mode-btn.active-block { background: #8f2d2d; color: #ffffff; }
+      .mode-btn.active-unblock { background: #2d6a8f; color: #ffffff; }
+      .mode-btn:disabled { cursor: not-allowed; opacity: 0.6; }
+
+      /* Primary & control buttons */
+      .btn-row { display: flex; gap: 6px; }
+      .btn {
+        border: none;
+        border-radius: 6px;
+        padding: 9px 12px;
+        font-size: 13px;
+        font-weight: 700;
+        cursor: pointer;
+        color: #ffffff;
+        transition: filter 0.15s, opacity 0.15s;
+      }
+      .btn:hover:not(:disabled) { filter: brightness(1.1); }
+      .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+      .btn-block { background: linear-gradient(180deg, #b83b3b 0%, #8e2828 100%); flex: 1; }
+      .btn-unblock { background: linear-gradient(180deg, #3282b8 0%, #245f88 100%); flex: 1; }
+      .btn-preview { background: linear-gradient(180deg, #5c7e10 0%, #46610c 100%); flex: 1; }
+      .btn-pause { background: #b87a14; flex: 1; }
+      .btn-stop { background: #8b2c2c; flex: 1; }
+      .btn-secondary {
+        background: #2a475e;
+        color: #dbe6f0;
+        font-size: 12px;
+        padding: 7px 10px;
+        width: 100%;
+      }
+      .hidden { display: none !important; }
+
+      /* Progress & stats box */
+      .status-card {
+        background: #141e2a;
+        border: 1px solid #2a3f55;
+        border-radius: 7px;
+        padding: 9px 10px;
+        display: flex;
+        flex-direction: column;
+        gap: 7px;
+      }
+      .progress-meta {
+        display: flex;
+        justify-content: space-between;
+        font-size: 11px;
+        color: #9cb2c5;
+        font-weight: 600;
+      }
+      .bar-outer {
+        width: 100%;
+        height: 8px;
+        background: #0e1620;
+        border-radius: 999px;
+        overflow: hidden;
+      }
+      .bar-inner {
+        width: 0%;
+        height: 100%;
+        background: linear-gradient(90deg, #4fa3d9, #66c0f4);
+        transition: width 0.18s ease;
+      }
+      .stats-grid {
+        display: grid;
+        grid-template-columns: repeat(3, 1fr);
+        gap: 6px;
+        text-align: center;
+      }
+      .stat-box {
+        background: #1b2838;
+        border-radius: 5px;
+        padding: 4px 4px;
+      }
+      .stat-val { font-size: 13px; font-weight: 700; color: #ffffff; }
+      .stat-lbl { font-size: 10px; color: #8f98a0; text-transform: uppercase; }
+      .stat-ok { color: #a4d007; }
+      .stat-err { color: #ff7b7b; }
+      .status-msg {
+        font-size: 12px;
+        color: #c7d5e0;
+        min-height: 18px;
+        word-break: break-word;
+      }
+      .status-msg.error { color: #ff8a8a; }
+      .status-msg.success { color: #a4d007; }
+      .hint-banner {
+        font-size: 11px;
+        color: #8f98a0;
+        text-align: center;
+      }
+
+      /* Collapsible options drawer */
+      details.options {
+        background: #162230;
+        border: 1px solid #2a3f55;
+        border-radius: 7px;
+        padding: 7px 9px;
+      }
+      details.options summary {
+        cursor: pointer;
+        user-select: none;
+        font-size: 12px;
+        font-weight: 600;
+        color: #66c0f4;
+        list-style: none;
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+      }
+      details.options summary::-webkit-details-marker { display: none; }
+      details.options summary::after { content: "▸"; font-size: 12px; }
+      details.options[open] summary::after { content: "▾"; }
+      .options-body {
+        margin-top: 9px;
+        padding-top: 9px;
+        border-top: 1px solid #26394d;
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+      }
+      .field-row {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        gap: 8px;
+        font-size: 12px;
+      }
+      .field-row select,
+      .field-row input[type="number"] {
+        width: 145px;
+        background: #24394d;
+        color: #ffffff;
+        border: 1px solid #3f5d7a;
+        border-radius: 4px;
+        padding: 4px 6px;
+        font-size: 12px;
+      }
+      .check-row {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        font-size: 12px;
+        cursor: pointer;
+      }
+      .check-row input[type="checkbox"] {
+        accent-color: #66c0f4;
+        width: 15px;
+        height: 15px;
+        margin: 0;
+        cursor: pointer;
+      }
+      .wl-block {
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+      }
+      .wl-label { font-size: 12px; font-weight: 600; color: #c7d5e0; }
+      .wl-area {
+        width: 100%;
+        background: #24394d;
+        color: #ffffff;
+        border: 1px solid #3f5d7a;
+        border-radius: 4px;
+        padding: 6px;
+        font-size: 11px;
+        font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+        resize: vertical;
+      }
+      .wl-meta { font-size: 11px; color: #8f98a0; }
+      .wl-meta.warn { color: #f5b942; }
+    `;
+
+    const card = document.createElement("div");
+    card.className = "card";
+
+    // --- Header ---
     const header = document.createElement("div");
-    Object.assign(header.style, {
-      display: "flex",
-      justifyContent: "space-between",
-      alignItems: "center",
-      padding: "8px 10px",
-      background: "#171a21",
-      cursor: "pointer",
-      userSelect: "none",
-      fontWeight: "bold",
-      color: "#66c0f4",
-    });
-    const titleSpan = document.createElement("span");
-    titleSpan.textContent = "Steam Group Blocker";
-    const toggleSpan = document.createElement("span");
-    toggleSpan.textContent = "−";
-    header.append(titleSpan, toggleSpan);
+    header.className = "header";
+    header.title = "Click to minimize or expand";
 
+    const headerLeft = document.createElement("div");
+    headerLeft.className = "header-left";
+    const titleEl = document.createElement("div");
+    titleEl.className = "title";
+    titleEl.textContent = "Steam Group Blocker";
+    const subtitleEl = document.createElement("div");
+    subtitleEl.className = "subtitle";
+    subtitleEl.textContent = `Group: ${groupName}`;
+    subtitleEl.title = GROUP_URL;
+    headerLeft.append(titleEl, subtitleEl);
+
+    const headerRight = document.createElement("div");
+    headerRight.className = "header-right";
+    const authPill = document.createElement("span");
+    authPill.className = isLoggedIn ? "pill pill-ok" : "pill pill-warn";
+    authPill.textContent = isLoggedIn ? "Signed In" : "Sign In";
+    authPill.title = isLoggedIn
+      ? "Logged into Steam – ready to run"
+      : "Please sign into Steam in this browser first";
+    const toggleBtn = document.createElement("span");
+    toggleBtn.className = "toggle-btn";
+    toggleBtn.textContent = initialSettings.collapsed ? "+" : "−";
+    headerRight.append(authPill, toggleBtn);
+    header.append(headerLeft, headerRight);
+
+    // --- Body ---
     const body = document.createElement("div");
-    Object.assign(body.style, {
-      padding: "10px",
-      display: "flex",
-      flexDirection: "column",
-      gap: "8px",
-    });
+    body.className = initialSettings.collapsed ? "body hidden" : "body";
 
-    header.addEventListener("click", () => {
-      const hidden = body.style.display === "none";
-      body.style.display = hidden ? "flex" : "none";
-      toggleSpan.textContent = hidden ? "−" : "+";
-    });
+    // Mode segmented switch (Block / Unblock)
+    const modeSwitch = document.createElement("div");
+    modeSwitch.className = "mode-switch";
+    const blockModeBtn = document.createElement("button");
+    blockModeBtn.type = "button";
+    blockModeBtn.className = "mode-btn";
+    blockModeBtn.textContent = "Block Members";
+    const unblockModeBtn = document.createElement("button");
+    unblockModeBtn.type = "button";
+    unblockModeBtn.className = "mode-btn";
+    unblockModeBtn.textContent = "Unblock Members";
+    modeSwitch.append(blockModeBtn, unblockModeBtn);
 
-    function makeRow(labelText, control) {
-      const row = document.createElement("label");
-      Object.assign(row.style, {
-        display: "flex",
-        justifyContent: "space-between",
-        alignItems: "center",
-        gap: "8px",
-      });
-      const lbl = document.createElement("span");
-      lbl.textContent = labelText;
-      row.append(lbl, control);
-      return row;
+    // Main Start button & Active Run controls (Pause / Stop)
+    const startRow = document.createElement("div");
+    startRow.className = "btn-row";
+    const startBtn = document.createElement("button");
+    startBtn.type = "button";
+    startBtn.className = "btn btn-block";
+    startRow.appendChild(startBtn);
+
+    const runControlsRow = document.createElement("div");
+    runControlsRow.className = "btn-row hidden";
+    const pauseBtn = document.createElement("button");
+    pauseBtn.type = "button";
+    pauseBtn.className = "btn btn-pause";
+    pauseBtn.textContent = "Pause";
+    const stopBtn = document.createElement("button");
+    stopBtn.type = "button";
+    stopBtn.className = "btn btn-stop";
+    stopBtn.textContent = "Stop";
+    runControlsRow.append(pauseBtn, stopBtn);
+
+    // Status & Progress Card
+    const statusCard = document.createElement("div");
+    statusCard.className = "status-card";
+
+    const progressMeta = document.createElement("div");
+    progressMeta.className = "progress-meta";
+    const pctText = document.createElement("span");
+    pctText.textContent = "0%";
+    const etaText = document.createElement("span");
+    etaText.textContent = "";
+    progressMeta.append(pctText, etaText);
+
+    const barOuter = document.createElement("div");
+    barOuter.className = "bar-outer";
+    const barInner = document.createElement("div");
+    barInner.className = "bar-inner";
+    barOuter.appendChild(barInner);
+
+    const statsGrid = document.createElement("div");
+    statsGrid.className = "stats-grid";
+
+    function makeStatBox(label, valueClass = "") {
+      const box = document.createElement("div");
+      box.className = "stat-box";
+      const val = document.createElement("div");
+      val.className = valueClass ? `stat-val ${valueClass}` : "stat-val";
+      val.textContent = "0";
+      const lbl = document.createElement("div");
+      lbl.className = "stat-lbl";
+      lbl.textContent = label;
+      box.append(val, lbl);
+      return { box, val };
     }
 
-    function styleInput(el, width = "115px") {
-      Object.assign(el.style, {
-        width,
-        background: "#2a475e",
-        color: "#ffffff",
-        border: "1px solid #4b6b82",
-        borderRadius: "3px",
-        padding: "3px 6px",
-        fontSize: "12px",
-        boxSizing: "border-box",
-      });
-      return el;
-    }
+    const okStat = makeStatBox("Done", "stat-ok");
+    const skipStat = makeStatBox("Skipped");
+    const errStat = makeStatBox("Failed", "stat-err");
+    statsGrid.append(okStat.box, skipStat.box, errStat.box);
 
-    // Mode selector
-    const modeSelect = styleInput(document.createElement("select"));
-    for (const [val, txt] of [
-      ["block", "Block"],
-      ["unblock", "Unblock"],
-    ]) {
+    const statusMsg = document.createElement("div");
+    statusMsg.className = "status-msg";
+    statusMsg.textContent = isLoggedIn
+      ? "Ready. Click the button above to begin."
+      : "Please sign into Steam before starting.";
+
+    statusCard.append(progressMeta, barOuter, statsGrid, statusMsg);
+
+    const tabHint = document.createElement("div");
+    tabHint.className = "hint-banner hidden";
+    tabHint.textContent = "Tip: Keep this tab visible so your browser doesn't slow it down.";
+
+    // --- Collapsible Options & Whitelist ---
+    const optionsDetails = document.createElement("details");
+    optionsDetails.className = "options";
+    const optionsSummary = document.createElement("summary");
+    optionsSummary.textContent = "Options & Whitelist";
+
+    const optionsBody = document.createElement("div");
+    optionsBody.className = "options-body";
+
+    // Speed preset dropdown
+    const speedRow = document.createElement("label");
+    speedRow.className = "field-row";
+    const speedLbl = document.createElement("span");
+    speedLbl.textContent = "Speed:";
+    const speedSelect = document.createElement("select");
+    for (const [key, cfg] of Object.entries(SPEED_PRESETS)) {
       const opt = document.createElement("option");
-      opt.value = val;
-      opt.textContent = txt;
-      modeSelect.appendChild(opt);
+      opt.value = key;
+      opt.textContent = cfg.label;
+      speedSelect.appendChild(opt);
     }
-    modeSelect.value = initialSettings.mode;
+    const customOpt = document.createElement("option");
+    customOpt.value = "custom";
+    customOpt.textContent = "Custom (ms)";
+    speedSelect.appendChild(customOpt);
+    speedSelect.value = initialSettings.speedPreset;
+    speedRow.append(speedLbl, speedSelect);
+
+    // Custom delay input (visible when "Custom" is selected)
+    const customDelayRow = document.createElement("label");
+    customDelayRow.className =
+      initialSettings.speedPreset === "custom" ? "field-row" : "field-row hidden";
+    const customDelayLbl = document.createElement("span");
+    customDelayLbl.textContent = "Custom delay (ms):";
+    const delayInput = document.createElement("input");
+    delayInput.type = "number";
+    delayInput.min = String(MIN_DELAY_MS);
+    delayInput.step = "50";
+    delayInput.value = String(initialSettings.delayMs);
+    customDelayRow.append(customDelayLbl, delayInput);
 
     // Max targets per run
-    const maxInput = styleInput(document.createElement("input"));
+    const maxRow = document.createElement("label");
+    maxRow.className = "field-row";
+    const maxLbl = document.createElement("span");
+    maxLbl.textContent = "Limit per run (0 = all):";
+    const maxInput = document.createElement("input");
     maxInput.type = "number";
     maxInput.min = "0";
     maxInput.value = "0";
-    maxInput.title = "0 = process all new members";
+    maxInput.title = "Set a number to process a small batch, or 0 for everyone";
+    maxRow.append(maxLbl, maxInput);
 
-    // Delay between requests (ms)
-    const delayInput = styleInput(document.createElement("input"));
-    delayInput.type = "number";
-    delayInput.min = String(MIN_DELAY_MS);
-    delayInput.step = "100";
-    delayInput.value = String(initialSettings.delayMs);
-
-    // Checkboxes
-    const dryRunCheck = document.createElement("input");
-    dryRunCheck.type = "checkbox";
-    dryRunCheck.checked = true; // Always start safely in Dry-Run
-
+    // Resume checkbox
+    const resumeRow = document.createElement("label");
+    resumeRow.className = "check-row";
     const resumeCheck = document.createElement("input");
     resumeCheck.type = "checkbox";
     resumeCheck.checked = initialSettings.resume;
+    const resumeSpan = document.createElement("span");
+    resumeSpan.textContent = "Skip already processed accounts (Resume)";
+    resumeRow.append(resumeCheck, resumeSpan);
 
-    // Collapsible whitelist section
-    const wlDetails = document.createElement("details");
-    const wlSummary = document.createElement("summary");
-    wlSummary.textContent = "Whitelist (protected SteamID64s)";
-    Object.assign(wlSummary.style, {
-      cursor: "pointer",
-      color: "#66c0f4",
-      userSelect: "none",
-    });
+    // Dry-Run checkbox (OFF by default as requested)
+    const dryRunRow = document.createElement("label");
+    dryRunRow.className = "check-row";
+    const dryRunCheck = document.createElement("input");
+    dryRunCheck.type = "checkbox";
+    dryRunCheck.checked = false;
+    const dryRunSpan = document.createElement("span");
+    dryRunSpan.textContent = "Preview only (Dry-Run – no changes made)";
+    dryRunRow.append(dryRunCheck, dryRunSpan);
 
-    const wlArea = styleInput(document.createElement("textarea"), "100%");
+    // Whitelist block
+    const wlBlock = document.createElement("div");
+    wlBlock.className = "wl-block";
+    const wlLabel = document.createElement("div");
+    wlLabel.className = "wl-label";
+    wlLabel.textContent = "Protected Accounts (Whitelist):";
+    const wlArea = document.createElement("textarea");
+    wlArea.className = "wl-area";
     wlArea.rows = 3;
-    wlArea.placeholder = "One SteamID64 per line (or comma-separated)";
+    wlArea.placeholder = "Paste friend SteamID64s here (one per line or comma-separated)";
     wlArea.value = String(GM_getValue(STORAGE_KEYS.WHITELIST, ""));
-    Object.assign(wlArea.style, { marginTop: "4px", resize: "vertical" });
-    wlArea.addEventListener("change", () => {
-      GM_setValue(STORAGE_KEYS.WHITELIST, wlArea.value);
-    });
-    wlDetails.append(wlSummary, wlArea);
+    const wlMeta = document.createElement("div");
+    wlMeta.className = "wl-meta";
+    wlBlock.append(wlLabel, wlArea, wlMeta);
 
-    // Progress bar
-    const barOuter = document.createElement("div");
-    Object.assign(barOuter.style, {
-      width: "100%",
-      height: "8px",
-      background: "#171a21",
-      borderRadius: "4px",
-      overflow: "hidden",
-    });
-    const barInner = document.createElement("div");
-    Object.assign(barInner.style, {
-      width: "0%",
-      height: "100%",
-      background: "#66c0f4",
-      transition: "width 0.15s ease",
-    });
-    barOuter.appendChild(barInner);
+    // Clear cache button
+    const resetBtn = document.createElement("button");
+    resetBtn.type = "button";
+    resetBtn.className = "btn btn-secondary";
+    resetBtn.textContent = `Clear Saved Progress (${initialCacheCount})`;
 
-    // Status & counters
-    const statusText = document.createElement("div");
-    statusText.textContent = "Ready (Dry-Run enabled).";
-    Object.assign(statusText.style, {
-      color: "#8f98a0",
-      minHeight: "32px",
-      lineHeight: "1.35",
-      wordBreak: "break-word",
-    });
-
-    const statsText = document.createElement("div");
-    statsText.textContent = "OK: 0 | Failed: 0 | Skipped: 0";
-    Object.assign(statsText.style, { fontWeight: "bold", color: "#ffffff" });
-
-    // Action buttons
-    const btnRow = document.createElement("div");
-    Object.assign(btnRow.style, { display: "flex", gap: "6px" });
-
-    function makeButton(text, bg) {
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.textContent = text;
-      Object.assign(btn.style, {
-        flex: "1",
-        padding: "6px 8px",
-        background: bg,
-        color: "#ffffff",
-        border: "none",
-        borderRadius: "3px",
-        cursor: "pointer",
-        fontWeight: "bold",
-        fontSize: "12px",
-      });
-      return btn;
-    }
-
-    const startBtn = makeButton("Start", "#5c7e10");
-    const pauseBtn = makeButton("Pause", "#b87a14");
-    const stopBtn = makeButton("Stop", "#8b2c2c");
-    pauseBtn.disabled = true;
-    pauseBtn.style.opacity = "0.5";
-    stopBtn.disabled = true;
-    stopBtn.style.opacity = "0.5";
-
-    const resetBtn = makeButton(`Clear Resume Cache (${initialCacheCount})`, "#2a475e");
-
-    btnRow.append(startBtn, pauseBtn, stopBtn);
-    body.append(
-      makeRow("Mode:", modeSelect),
-      makeRow("Max targets (0 = all):", maxInput),
-      makeRow("Delay per request (ms):", delayInput),
-      makeRow("Dry-Run (preview only):", dryRunCheck),
-      makeRow("Resume (skip processed):", resumeCheck),
-      wlDetails,
-      barOuter,
-      statsText,
-      statusText,
-      btnRow,
+    optionsBody.append(
+      speedRow,
+      customDelayRow,
+      maxRow,
+      resumeRow,
+      dryRunRow,
+      wlBlock,
       resetBtn
     );
+    optionsDetails.append(optionsSummary, optionsBody);
 
-    root.append(header, body);
-    document.body.appendChild(root);
+    body.append(modeSwitch, startRow, runControlsRow, statusCard, tabHint, optionsDetails);
+    card.append(header, body);
+    shadow.append(style, card);
+    document.body.appendChild(host);
 
     return {
-      modeSelect,
-      maxInput,
-      delayInput,
-      dryRunCheck,
-      resumeCheck,
-      wlArea,
-      barInner,
-      statusText,
-      statsText,
+      header,
+      body,
+      toggleBtn,
+      authPill,
+      blockModeBtn,
+      unblockModeBtn,
+      startRow,
       startBtn,
+      runControlsRow,
       pauseBtn,
       stopBtn,
+      pctText,
+      etaText,
+      barInner,
+      okVal: okStat.val,
+      skipVal: skipStat.val,
+      errVal: errStat.val,
+      statusMsg,
+      tabHint,
+      speedSelect,
+      customDelayRow,
+      delayInput,
+      maxInput,
+      resumeCheck,
+      dryRunCheck,
+      wlArea,
+      wlMeta,
       resetBtn,
     };
   }
@@ -802,15 +1215,90 @@
   // Main Controller
   // ===========================================================================
 
-  const ui = createPanel(loadSettings(), Object.keys(loadStateMap()).length);
+  const initialSettings = loadSettings();
+  const groupDisplayName = getGroupDisplayName();
+  const initialLoggedIn = Boolean(getSessionId() && getOwnSteamId());
+
+  const ui = createPanel(
+    initialSettings,
+    Object.keys(loadStateMap()).length,
+    groupDisplayName,
+    initialLoggedIn
+  );
+
+  let currentMode = initialSettings.mode;
+  let isCollapsed = initialSettings.collapsed;
   let activeController = null;
   let activeFlushFn = null;
   let isLiveRunActive = false;
   let isPaused = false;
+  let pauseStartedAt = 0;
+  let totalPausedMs = 0;
+
+  function persistCurrentSettings() {
+    saveSettings({
+      mode: currentMode,
+      speedPreset: ui.speedSelect.value,
+      delayMs: getSelectedDelayMs(),
+      resume: ui.resumeCheck.checked,
+      collapsed: isCollapsed,
+    });
+  }
+
+  function getSelectedDelayMs() {
+    const preset = ui.speedSelect.value;
+    if (preset !== "custom" && Object.hasOwn(SPEED_PRESETS, preset)) {
+      return SPEED_PRESETS[preset].delayMs;
+    }
+    return Math.max(MIN_DELAY_MS, parseInt(ui.delayInput.value, 10) || DEFAULT_DELAY_MS);
+  }
+
+  function refreshModeAndButtonUI() {
+    ui.blockModeBtn.className =
+      currentMode === "block" ? "mode-btn active-block" : "mode-btn";
+    ui.unblockModeBtn.className =
+      currentMode === "unblock" ? "mode-btn active-unblock" : "mode-btn";
+
+    if (ui.dryRunCheck.checked) {
+      ui.startBtn.className = "btn btn-preview";
+      ui.startBtn.textContent =
+        currentMode === "block" ? "Preview Block (Dry-Run)" : "Preview Unblock (Dry-Run)";
+    } else if (currentMode === "block") {
+      ui.startBtn.className = "btn btn-block";
+      ui.startBtn.textContent = "Block Group Members";
+    } else {
+      ui.startBtn.className = "btn btn-unblock";
+      ui.startBtn.textContent = "Unblock Group Members";
+    }
+  }
+
+  function refreshWhitelistFeedback() {
+    const { ids, invalidCount } = parseWhitelistDetailed(ui.wlArea.value);
+    const baseText = `Your own account + ${ids.size} whitelisted ID(s) protected.`;
+    if (invalidCount > 0) {
+      ui.wlMeta.className = "wl-meta warn";
+      ui.wlMeta.textContent = `${baseText} (${invalidCount} invalid entry ignored – use 17-digit SteamID64)`;
+    } else {
+      ui.wlMeta.className = "wl-meta";
+      ui.wlMeta.textContent = baseText;
+    }
+  }
 
   function updateCacheButtonLabel(count) {
     const n = typeof count === "number" ? count : Object.keys(loadStateMap()).length;
-    ui.resetBtn.textContent = `Clear Resume Cache (${n})`;
+    ui.resetBtn.textContent = `Clear Saved Progress (${n})`;
+  }
+
+  function setStatus(msg, tone = "") {
+    ui.statusMsg.textContent = msg;
+    ui.statusMsg.className = tone ? `status-msg ${tone}` : "status-msg";
+  }
+
+  function setProgress(done, total, etaLabel = "") {
+    const pct = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 0;
+    ui.barInner.style.width = `${pct}%`;
+    ui.pctText.textContent = total > 0 ? `${pct}% (${done}/${total})` : `${pct}%`;
+    ui.etaText.textContent = etaLabel;
   }
 
   function onPageHide() {
@@ -828,6 +1316,8 @@
   function setRunning(running, isLive = false) {
     isLiveRunActive = running && isLive;
     isPaused = false;
+    pauseStartedAt = 0;
+    totalPausedMs = 0;
     ui.pauseBtn.textContent = "Pause";
 
     if (isLiveRunActive) {
@@ -838,43 +1328,102 @@
       window.removeEventListener("pagehide", onPageHide);
     }
 
-    ui.startBtn.disabled = running;
-    ui.startBtn.style.opacity = running ? "0.5" : "1";
-    ui.pauseBtn.disabled = !running;
-    ui.pauseBtn.style.opacity = running ? "1" : "0.5";
-    ui.stopBtn.disabled = !running;
-    ui.stopBtn.style.opacity = running ? "1" : "0.5";
-    ui.modeSelect.disabled = running;
-    ui.maxInput.disabled = running;
+    ui.startRow.classList.toggle("hidden", running);
+    ui.runControlsRow.classList.toggle("hidden", !running);
+    ui.tabHint.classList.toggle("hidden", !(running && isLive));
+
+    ui.blockModeBtn.disabled = running;
+    ui.unblockModeBtn.disabled = running;
+    ui.speedSelect.disabled = running;
     ui.delayInput.disabled = running;
-    ui.dryRunCheck.disabled = running;
+    ui.maxInput.disabled = running;
     ui.resumeCheck.disabled = running;
+    ui.dryRunCheck.disabled = running;
     ui.wlArea.disabled = running;
     ui.resetBtn.disabled = running;
   }
 
-  function setStatus(msg) {
-    ui.statusText.textContent = msg;
-  }
-
-  function setProgress(done, total) {
-    const pct = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 0;
-    ui.barInner.style.width = `${pct}%`;
-  }
-
+  /** Pauses execution cleanly while keeping Pause duration out of ETA calculations. */
   async function waitWhilePaused(signal) {
     if (!isPaused) return;
     setStatus("Paused. Click Resume to continue.");
     while (isPaused) {
-      await sleepAbortable(200, signal);
+      await sleepAbortable(150, signal);
     }
   }
 
+  /**
+   * Inter-request delay that reacts almost immediately to Pause and Stop,
+   * so clicking Pause feels instantaneous.
+   */
+  async function sleepPausable(ms, signal) {
+    let remaining = ms;
+    while (remaining > 0) {
+      await waitWhilePaused(signal);
+      const step = Math.min(150, remaining);
+      const t0 = performance.now();
+      await sleepAbortable(step, signal);
+      remaining -= performance.now() - t0;
+    }
+  }
+
+  // --- Wire up UI Events ---
+
+  refreshModeAndButtonUI();
+  refreshWhitelistFeedback();
+
+  ui.header.addEventListener("click", () => {
+    isCollapsed = !isCollapsed;
+    ui.body.classList.toggle("hidden", isCollapsed);
+    ui.toggleBtn.textContent = isCollapsed ? "+" : "−";
+    persistCurrentSettings();
+  });
+
+  ui.blockModeBtn.addEventListener("click", () => {
+    currentMode = "block";
+    refreshModeAndButtonUI();
+    persistCurrentSettings();
+  });
+
+  ui.unblockModeBtn.addEventListener("click", () => {
+    currentMode = "unblock";
+    refreshModeAndButtonUI();
+    persistCurrentSettings();
+  });
+
+  ui.speedSelect.addEventListener("change", () => {
+    const val = ui.speedSelect.value;
+    ui.customDelayRow.classList.toggle("hidden", val !== "custom");
+    if (val !== "custom" && Object.hasOwn(SPEED_PRESETS, val)) {
+      ui.delayInput.value = String(SPEED_PRESETS[val].delayMs);
+    }
+    persistCurrentSettings();
+  });
+
+  ui.delayInput.addEventListener("change", () => {
+    const safe = Math.max(MIN_DELAY_MS, parseInt(ui.delayInput.value, 10) || DEFAULT_DELAY_MS);
+    ui.delayInput.value = String(safe);
+    persistCurrentSettings();
+  });
+
+  ui.resumeCheck.addEventListener("change", persistCurrentSettings);
+  ui.dryRunCheck.addEventListener("change", refreshModeAndButtonUI);
+
+  ui.wlArea.addEventListener("input", refreshWhitelistFeedback);
+  ui.wlArea.addEventListener("change", () => {
+    GM_setValue(STORAGE_KEYS.WHITELIST, ui.wlArea.value);
+    refreshWhitelistFeedback();
+  });
+
   ui.resetBtn.addEventListener("click", () => {
-    if (window.confirm("Clear all saved resume progress?")) {
+    if (
+      window.confirm(
+        "Clear all saved progress? Previously processed accounts will be checked again on future runs."
+      )
+    ) {
       clearStateMap();
       updateCacheButtonLabel(0);
-      setStatus("Resume cache cleared.");
+      setStatus("Saved progress cleared.");
     }
   });
 
@@ -882,50 +1431,69 @@
     if (!activeController) return;
     isPaused = !isPaused;
     ui.pauseBtn.textContent = isPaused ? "Resume" : "Pause";
-    if (isPaused) setStatus("Paused. Click Resume to continue.");
+    if (isPaused) {
+      pauseStartedAt = performance.now();
+      setStatus("Paused. Click Resume to continue.");
+    } else if (pauseStartedAt > 0) {
+      totalPausedMs += performance.now() - pauseStartedAt;
+      pauseStartedAt = 0;
+      setStatus("Resuming…");
+    }
   });
 
   ui.stopBtn.addEventListener("click", () => {
     if (activeController) {
       isPaused = false;
-      setStatus("Stopping …");
+      setStatus("Stopping and saving progress…");
       activeController.abort();
     }
   });
 
+  // --- Main Execution Flow ---
+
   ui.startBtn.addEventListener("click", async () => {
-    const mode = ui.modeSelect.value === "unblock" ? "unblock" : "block";
+    const mode = currentMode;
     const dryRun = ui.dryRunCheck.checked;
     const useResume = ui.resumeCheck.checked;
     const maxTargets = Math.max(0, parseInt(ui.maxInput.value, 10) || 0);
-    const delayMs = Math.max(MIN_DELAY_MS, parseInt(ui.delayInput.value, 10) || DEFAULT_DELAY_MS);
+    const baseDelayMs = getSelectedDelayMs();
 
-    // Reflect sanitized numeric values back into the inputs
+    // Reflect sanitized values in UI and persist preferences
     ui.maxInput.value = String(maxTargets);
-    ui.delayInput.value = String(delayMs);
-
-    // Persist preferences & whitelist before starting
-    saveSettings({ mode, delayMs, resume: useResume });
+    ui.delayInput.value = String(baseDelayMs);
+    persistCurrentSettings();
     GM_setValue(STORAGE_KEYS.WHITELIST, ui.wlArea.value);
-    const protectedIds = parseWhitelist(ui.wlArea.value);
 
+    const { ids: protectedIds } = parseWhitelistDetailed(ui.wlArea.value);
     const sessionId = getSessionId();
     const ownSteamId = getOwnSteamId();
     if (ownSteamId) protectedIds.add(ownSteamId);
 
-    // Require an active Steam login for live runs
-    if (!dryRun && (!sessionId || !ownSteamId)) {
-      setStatus("Not logged into Steam. Please log in first or enable Dry-Run.");
+    // Refresh login badge dynamically
+    const loggedIn = Boolean(sessionId && ownSteamId);
+    ui.authPill.className = loggedIn ? "pill pill-ok" : "pill pill-warn";
+    ui.authPill.textContent = loggedIn ? "Signed In" : "Sign In";
+
+    if (!dryRun && !loggedIn) {
+      setStatus(
+        "You are not signed into Steam. Please log in on steamcommunity.com, refresh this page, and try again.",
+        "error"
+      );
       return;
     }
 
-    // Safety confirmation for live runs
+    // Friendly safety confirmation before making real changes
     if (!dryRun) {
       const actionVerb = mode === "block" ? "BLOCK" : "UNBLOCK";
-      const limitInfo = maxTargets > 0 ? `up to ${maxTargets}` : "all new";
-      if (!window.confirm(`Start LIVE run to ${actionVerb} ${limitInfo} members of this group?`)) {
-        return;
-      }
+      const scopeText =
+        maxTargets > 0 ? `up to ${maxTargets} members` : "all remaining members";
+      const okToStart = window.confirm(
+        `Group: ${groupDisplayName}\n\n` +
+          `This will ${actionVerb} ${scopeText} on your Steam account.\n` +
+          `Your own account and whitelisted IDs are automatically protected.\n\n` +
+          `Continue?`
+      );
+      if (!okToStart) return;
     }
 
     activeController = new AbortController();
@@ -945,7 +1513,7 @@
 
     activeFlushFn = flushPendingDelta;
     setRunning(true, !dryRun);
-    setProgress(0, 1);
+    setProgress(0, 0);
 
     let skippedKnown = 0;
     let skippedProtected = 0;
@@ -953,16 +1521,26 @@
     let err = 0;
     let failStreak = 0;
     let lastFailureReason = "";
+    let effectiveDelayMs = baseDelayMs;
     const recentOutcomes = [];
 
     const updateStats = () => {
-      ui.statsText.textContent = `OK: ${ok} | Failed: ${err} | Skipped: ${
-        skippedKnown + skippedProtected
-      }`;
+      ui.okVal.textContent = String(ok);
+      ui.skipVal.textContent = String(skippedKnown + skippedProtected);
+      ui.errVal.textContent = String(err);
+    };
+    updateStats();
+
+    const handleRateLimitSlowdown = () => {
+      const nextDelay = Math.min(MAX_ADAPTIVE_DELAY_MS, Math.round(effectiveDelayMs * 1.25));
+      if (nextDelay > effectiveDelayMs) {
+        effectiveDelayMs = nextDelay;
+        console.info(`[SGB] Adaptive slowdown: delay increased to ${effectiveDelayMs}ms`);
+      }
     };
 
     try {
-      // --- Phase 1: Fetch member list XML pages ---
+      // --- Phase 1: Fetch group member list XML pages ---
       const seen = new Set();
       const targets = [];
       let page = 1;
@@ -970,7 +1548,7 @@
 
       while (true) {
         await waitWhilePaused(signal);
-        setStatus(`Fetching member list: page ${page}/${totalPages} …`);
+        setStatus(`Loading member list (page ${page} of ${totalPages})…`);
         const res = await fetchMembersPage(page, signal, setStatus);
         totalPages = res.totalPages;
 
@@ -992,7 +1570,7 @@
           if (maxTargets > 0 && targets.length >= maxTargets) break;
         }
 
-        setProgress(page, totalPages);
+        setProgress(page, totalPages, "Reading list…");
         updateStats();
 
         if (
@@ -1004,36 +1582,48 @@
           break;
         }
         page++;
-        await sleepAbortable(PAGE_FETCH_DELAY_MS, signal);
+        await sleepPausable(PAGE_FETCH_DELAY_MS, signal);
       }
 
       if (targets.length === 0) {
-        setProgress(1, 1);
-        setStatus(`No new targets found (skipped: ${skippedKnown + skippedProtected}).`);
+        setProgress(1, 1, "");
+        setStatus(
+          `Nothing new to process (skipped ${skippedKnown + skippedProtected} protected or already done).`,
+          "success"
+        );
         return;
       }
 
       if (dryRun) {
-        setProgress(1, 1);
+        setProgress(targets.length, targets.length, "Preview");
         setStatus(
-          `DRY RUN complete: ${targets.length} account(s) would be ${
+          `Preview complete: ${targets.length} account(s) would be ${
             mode === "block" ? "blocked" : "unblocked"
-          } (skipped: ${skippedKnown + skippedProtected}).`
+          }. Uncheck "Preview only" to run for real.`,
+          "success"
         );
         return;
       }
 
-      // --- Phase 2: Sequential Block / Unblock with Jitter & Circuit-Breaker ---
-      setProgress(0, targets.length);
+      // --- Phase 2: Process accounts sequentially with adaptive pacing & circuit-breaker ---
+      const actionStartTs = performance.now();
+      totalPausedMs = 0;
+      setProgress(0, targets.length, "Estimating time…");
 
       for (let i = 0; i < targets.length; i++) {
         await waitWhilePaused(signal);
         const sid = targets[i];
-        setStatus(
-          `${mode === "block" ? "Blocking" : "Unblocking"} ${i + 1}/${targets.length} (${sid}) …`
-        );
+        const verb = mode === "block" ? "Blocking" : "Unblocking";
+        setStatus(`${verb} member ${i + 1} of ${targets.length}…`);
 
-        const result = await postBlockAction(sid, mode, sessionId, signal, setStatus);
+        const result = await postBlockAction(
+          sid,
+          mode,
+          sessionId,
+          signal,
+          setStatus,
+          handleRateLimitSlowdown
+        );
 
         if (result.ok) {
           ok++;
@@ -1054,14 +1644,23 @@
           recentOutcomes.shift();
         }
 
-        setProgress(i + 1, targets.length);
+        const processed = i + 1;
+        let etaStr = "";
+        if (processed >= 3 && processed < targets.length) {
+          const activeElapsed = Math.max(1, performance.now() - actionStartTs - totalPausedMs);
+          const avgPerUser = activeElapsed / processed;
+          etaStr = formatEta(avgPerUser * (targets.length - processed));
+        }
+
+        setProgress(processed, targets.length, etaStr);
         updateStats();
 
         // Circuit-breaker check: consecutive failures
         if (failStreak >= BREAKER_FAIL_STREAK) {
-          const reasonSuffix = lastFailureReason ? `; last: ${lastFailureReason}` : "";
+          const detail = lastFailureReason ? ` (${lastFailureReason})` : "";
           setStatus(
-            `Circuit-breaker tripped (${failStreak} consecutive failures${reasonSuffix}). Progress saved.`
+            `Stopped automatically after ${failStreak} failures in a row${detail}. Your progress was saved.`,
+            "error"
           );
           return;
         }
@@ -1071,31 +1670,37 @@
           const windowFailures = recentOutcomes.filter((x) => !x).length;
           const errRate = windowFailures / recentOutcomes.length;
           if (errRate > BREAKER_ERROR_RATE) {
-            const reasonSuffix = lastFailureReason ? `; last: ${lastFailureReason}` : "";
+            const detail = lastFailureReason ? ` (${lastFailureReason})` : "";
             setStatus(
-              `Circuit-breaker tripped (${Math.round(errRate * 100)}% error rate${reasonSuffix}). Progress saved.`
+              `Stopped automatically due to high error rate (${Math.round(
+                errRate * 100
+              )}%)${detail}. Your progress was saved.`,
+              "error"
             );
             return;
           }
         }
 
-        // Configured delay + 0–25% jitter to reduce rate-limit risk
+        // Adaptive delay + 0–15% jitter to stay fast while reducing rate-limit spikes
         if (i + 1 < targets.length) {
-          const jitter = Math.random() * delayMs * 0.25;
-          await sleepAbortable(delayMs + jitter, signal);
+          const jitter = Math.random() * effectiveDelayMs * JITTER_RATIO;
+          await sleepPausable(effectiveDelayMs + jitter, signal);
         }
       }
 
-      const finalSuffix = err > 0 && lastFailureReason ? ` (last error: ${lastFailureReason})` : "";
-      setStatus(`Done! ${ok} succeeded, ${err} failed.${finalSuffix}`);
+      const suffix = err > 0 && lastFailureReason ? ` (last issue: ${lastFailureReason})` : "";
+      setStatus(
+        `Finished! ${ok} completed, ${err} failed.${suffix}`,
+        err === 0 ? "success" : ""
+      );
     } catch (e) {
       if (e.name === "AbortError") {
-        setStatus(`Stopped by user (progress saved: ${ok} OK).`);
+        setStatus(`Stopped. Progress saved (${ok} completed).`);
       } else if (e instanceof AuthExpiredError) {
-        setStatus(e.message);
+        setStatus(e.message, "error");
       } else {
         console.error("[SGB] Error:", e);
-        setStatus(`Error: ${e.message || e}`);
+        setStatus(`Error: ${e.message || e}`, "error");
       }
     } finally {
       flushPendingDelta();
